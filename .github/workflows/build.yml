@@ -10,7 +10,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - run: bash ./gradlew build
+        working-directory: alina github
       - uses: actions/upload-artifact@v6
         with:
           name: alina-jar
-          path: build/libs/*.jar
+          path: alina github/build/libs/*.jar
