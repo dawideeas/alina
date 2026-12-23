@@ -8,7 +8,7 @@ jobs:
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 25
       - run: bash ./gradlew build
         working-directory: alina github
       - uses: actions/upload-artifact@v6
