@@ -9,6 +9,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.monster.Monster;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -52,7 +54,7 @@ public final class AlinaBrain {
                 }
             } else {
                 MISSING.put(id, 0);
-                boolean far = alina.level() != player.level() || alina.distanceToSqr(player) > 24 * 24;
+                boolean far = !alina.isBusy() && (alina.level() != player.level() || alina.distanceToSqr(player) > 24 * 24);
                 if (!m.staying && far && (player.onGround() || player.isInWater())) {
                     if (alina.level() == player.level()) {
                         alina.teleportTo(player.getX(), player.getY(), player.getZ());
@@ -94,8 +96,7 @@ public final class AlinaBrain {
 
     private static void greet(ServerPlayer player, AlinaState.Memory m, AlinaState state) {
         if (!m.met) {
-            say(player, "Привет " + player.getGameProfile().name()
-                    + " я Алина... я пока что не знаю ничего об этом мире но я буду всё изучать) приятно познакомиться");
+            say(player, String.format(Lines.any(Lines.INTRO), player.getGameProfile().name()));
             m.met = true;
             state.setDirty();
             return;
@@ -113,24 +114,76 @@ public final class AlinaBrain {
         if (after > before) say(player, Lines.LEVEL_UP[after - 1]);
     }
 
+    private static boolean has(String text, String... phrases) {
+        for (String p : phrases) {
+            if (text.contains(" " + p + " ")) return true;
+        }
+        return false;
+    }
+
     static void onChat(ServerPlayer player, String raw) {
-        String text = raw.toLowerCase().replace('ё', 'е');
+        String text = " " + raw.toLowerCase().replace('ё', 'е').replaceAll("[^\\p{L}\\p{Nd}]+", " ").trim() + " ";
         AlinaState state = AlinaState.get(player.level().getServer());
         AlinaState.Memory m = state.of(player.getUUID());
         AlinaEntity alina = find(player.level().getServer(), m.entityId);
+        boolean near = alina != null && alina.level() == player.level();
+        int t = m.trust;
 
-        if (text.contains("стой тут")) {
-            if (alina == null) return;
-            m.staying = true;
-            alina.getNavigation().stop();
-            say(player, Lines.pick(Lines.STAY, m.trust));
-        } else if (text.contains("пойдем со мной")) {
+        if (has(text, "пойдем со мной", "иди за мной", "пошли со мной")) {
             m.staying = false;
-            say(player, Lines.pick(Lines.FOLLOW, m.trust));
-        } else if (text.contains("посмотри туда")) {
-            if (alina == null || alina.level() != player.level()) return;
-            alina.lookWhere(player.pick(40, 1.0F, false).getLocation());
-            say(player, Lines.pick(Lines.LOOK, m.trust));
+            if (alina != null) alina.release();
+            say(player, Lines.pick(Lines.FOLLOW, t));
+        } else if (has(text, "запомни дом", "это наш дом")) {
+            m.home = player.blockPosition();
+            say(player, Lines.pick(Lines.SET_HOME, t));
+        } else if (has(text, "где дом", "где наш дом")) {
+            if (m.home == null) {
+                say(player, Lines.pick(Lines.NO_HOME, t));
+            } else {
+                if (near) alina.lookWhere(Vec3.atCenterOf(m.home));
+                say(player, String.format(Lines.pick(Lines.HOME, t),
+                        "X " + m.home.getX() + ", Y " + m.home.getY() + ", Z " + m.home.getZ()));
+            }
+        } else if (has(text, "стой тут", "стой здесь", "посмотри туда", "иди сюда", "подойди", "сядь", "присядь",
+                "потанцуй", "что рядом", "кто рядом", "как ты", "как дела", "спасибо", "ты молодец")) {
+            if (!near) {
+                say(player, Lines.pick(Lines.FAR, t));
+                return;
+            }
+            if (has(text, "стой тут", "стой здесь")) {
+                m.staying = true;
+                alina.release();
+                say(player, Lines.pick(Lines.STAY, t));
+            } else if (has(text, "посмотри туда")) {
+                alina.lookWhere(player.pick(40, 1.0F, false).getLocation());
+                say(player, Lines.pick(Lines.LOOK, t));
+            } else if (has(text, "иди сюда", "подойди")) {
+                alina.release();
+                if (alina.distanceToSqr(player) > 24 * 24) alina.teleportTo(player.getX(), player.getY(), player.getZ());
+                else alina.getNavigation().moveTo(player, 1.35);
+                say(player, Lines.pick(Lines.COME, t));
+            } else if (has(text, "сядь", "присядь")) {
+                m.staying = true;
+                alina.release();
+                alina.sit();
+                say(player, Lines.pick(Lines.SIT, t));
+            } else if (has(text, "потанцуй")) {
+                alina.release();
+                alina.dance();
+                say(player, Lines.pick(Lines.DANCE, t));
+            } else if (has(text, "что рядом", "кто рядом")) {
+                int count = player.level().getEntitiesOfClass(Monster.class, player.getBoundingBox().inflate(24)).size();
+                say(player, count == 0 ? Lines.pick(Lines.SAFE, t) : String.format(Lines.pick(Lines.DANGER, t), count));
+            } else if (has(text, "как ты", "как дела")) {
+                say(player, Lines.pick(Lines.HOW, t) + " (привязанность: " + t + ")");
+            } else {
+                long now = player.level().getGameTime();
+                if (now - m.lastThanks > 6000 || m.lastThanks == 0) {
+                    m.lastThanks = now;
+                    addTrust(player, m, state, 2);
+                }
+                say(player, Lines.pick(Lines.THANKS, m.trust));
+            }
         } else {
             return;
         }

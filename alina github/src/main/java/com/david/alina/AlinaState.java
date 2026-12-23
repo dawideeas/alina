@@ -2,6 +2,7 @@ package com.david.alina;
 
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.saveddata.SavedData;
@@ -20,22 +21,26 @@ public class AlinaState extends SavedData {
         public int trust;
         public String lastEvent = "";
         public UUID entityId;
+        public BlockPos home;
+        public long lastThanks;
 
         static final Codec<Memory> CODEC = RecordCodecBuilder.create(i -> i.group(
                 Codec.BOOL.fieldOf("met").forGetter(m -> m.met),
                 Codec.BOOL.fieldOf("staying").forGetter(m -> m.staying),
                 Codec.INT.fieldOf("trust").forGetter(m -> m.trust),
                 Codec.STRING.fieldOf("lastEvent").forGetter(m -> m.lastEvent),
-                UUIDUtil.CODEC.optionalFieldOf("entity").forGetter(m -> Optional.ofNullable(m.entityId))
+                UUIDUtil.CODEC.optionalFieldOf("entity").forGetter(m -> Optional.ofNullable(m.entityId)),
+                BlockPos.CODEC.optionalFieldOf("home").forGetter(m -> Optional.ofNullable(m.home))
         ).apply(i, Memory::load));
 
-        private static Memory load(boolean met, boolean staying, int trust, String lastEvent, Optional<UUID> entity) {
+        private static Memory load(boolean met, boolean staying, int trust, String lastEvent, Optional<UUID> entity, Optional<BlockPos> home) {
             Memory m = new Memory();
             m.met = met;
             m.staying = staying;
             m.trust = trust;
             m.lastEvent = lastEvent;
             m.entityId = entity.orElse(null);
+            m.home = home.orElse(null);
             return m;
         }
     }

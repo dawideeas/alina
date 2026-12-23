@@ -1,6 +1,16 @@
 package com.david.alina;
 
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.UUIDUtil;
+import net.minecraft.network.syncher.EntityDataAccessor;
+import net.minecraft.network.syncher.EntityDataSerializers;
+import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ai.util.DefaultRandomPos;
+import net.minecraft.world.entity.monster.Monster;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
@@ -24,6 +34,18 @@ import java.util.EnumSet;
 import java.util.UUID;
 
 public class AlinaEntity extends PathfinderMob {
+    private static final EntityDataAccessor<Boolean> SITTING =
+            SynchedEntityData.defineId(AlinaEntity.class, EntityDataSerializers.BOOLEAN);
+
+    private enum Phase { CALM, FLEE, TO_CORNER, REST }
+
+    private Phase phase = Phase.CALM;
+    private int phaseTicks;
+    private int sinceHit = 1000;
+    private Entity attacker;
+    private BlockPos corner;
+    private boolean manualSit;
+    private int danceTicks;
     private UUID owner;
     private Vec3 lookPoint;
     private int lookTicks;
@@ -49,6 +71,130 @@ public class AlinaEntity extends PathfinderMob {
         goalSelector.addGoal(3, new LookAtPlayerGoal(this, Player.class, 8));
     }
 
+    @Override
+    protected void defineSynchedData(SynchedEntityData.Builder builder) {
+        super.defineSynchedData(builder);
+        builder.define(SITTING, false);
+    }
+
+    public boolean isSitting() {
+        return entityData.get(SITTING);
+    }
+
+    public boolean isBusy() {
+        return phase != Phase.CALM;
+    }
+
+    /** Встать и забыть про страх и танцы. */
+    public void release() {
+        phase = Phase.CALM;
+        manualSit = false;
+        danceTicks = 0;
+        lookTicks = 0;
+        entityData.set(SITTING, false);
+        getNavigation().stop();
+    }
+
+    public void sit() {
+        manualSit = true;
+    }
+
+    public void dance() {
+        danceTicks = 80;
+    }
+
+    private void say(String[][] lines) {
+        ServerPlayer p = ownerPlayer();
+        if (p != null) AlinaBrain.say(p, Lines.pick(lines, AlinaState.get(p.level().getServer()).of(owner).trust));
+    }
+
+    private void startle(Entity threat) {
+        attacker = threat;
+        if (phase == Phase.FLEE) return;
+        release();
+        phase = Phase.FLEE;
+        say(threat.getUUID().equals(owner) ? Lines.OUCH : Lines.SCARED);
+    }
+
+    private void survive(ServerLevel level) {
+        sinceHit++;
+        if (tickCount % 40 == 0 && phase != Phase.FLEE && getHealth() < getMaxHealth()) heal(1);
+
+        if (tickCount % 10 == 0) {
+            var close = level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(5),
+                    m -> m.isAlive() && hasLineOfSight(m));
+            if (!close.isEmpty()) startle(close.get(0));
+        }
+
+        if (phase == Phase.FLEE) {
+            if (tickCount % 10 != 0) return;
+            var monsters = level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(10), Entity::isAlive);
+            if (monsters.isEmpty() && sinceHit > 100) {
+                goToCorner(level);
+                return;
+            }
+            Entity threat = monsters.isEmpty() ? attacker : monsters.get(0);
+            if (threat != null && (getNavigation().isDone() || tickCount % 30 == 0)) runFrom(level, threat);
+        } else if (phase == Phase.TO_CORNER) {
+            boolean arrived = distanceToSqr(Vec3.atBottomCenterOf(corner)) < 1.5;
+            if (arrived || --phaseTicks <= 0 || getNavigation().isDone()) rest();
+        } else if (phase == Phase.REST) {
+            getNavigation().stop();
+            if (--phaseTicks <= 0) {
+                phase = Phase.CALM;
+                say(Lines.RECOVERED);
+            }
+        }
+    }
+
+    private void runFrom(ServerLevel level, Entity threat) {
+        Vec3 best = null;
+        for (int i = 0; i < 10; i++) {
+            Vec3 pos = DefaultRandomPos.getPosAway(this, 16, 7, threat.position());
+            if (pos == null) continue;
+            if (best == null) best = pos;
+            // прячемся: точка, которую обидчик не видит
+            HitResult hit = level.clip(new ClipContext(threat.getEyePosition(), pos.add(0, 1.4, 0),
+                    ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
+            if (hit.getType() == HitResult.Type.BLOCK) {
+                best = pos;
+                break;
+            }
+        }
+        if (best != null) getNavigation().moveTo(best.x, best.y, best.z, 1.5);
+    }
+
+    private boolean solid(BlockPos pos) {
+        return !level().getBlockState(pos).getCollisionShape(level(), pos).isEmpty();
+    }
+
+    private boolean isCorner(BlockPos pos) {
+        if (solid(pos) || solid(pos.above()) || !solid(pos.below())) return false;
+        return (solid(pos.relative(Direction.NORTH)) || solid(pos.relative(Direction.SOUTH)))
+                && (solid(pos.relative(Direction.WEST)) || solid(pos.relative(Direction.EAST)));
+    }
+
+    private void goToCorner(ServerLevel level) {
+        BlockPos me = blockPosition();
+        corner = null;
+        for (BlockPos pos : BlockPos.betweenClosed(me.offset(-8, -2, -8), me.offset(8, 2, 8))) {
+            if (isCorner(pos) && (corner == null || pos.distSqr(me) < corner.distSqr(me))) corner = pos.immutable();
+        }
+        if (corner != null && getNavigation().moveTo(corner.getX() + 0.5, corner.getY(), corner.getZ() + 0.5, 1.1)) {
+            phase = Phase.TO_CORNER;
+            phaseTicks = 200;
+        } else {
+            rest(); // угла рядом нет, садимся где стоим
+        }
+    }
+
+    private void rest() {
+        phase = Phase.REST;
+        phaseTicks = 200; // 10 секунд
+        getNavigation().stop();
+        say(Lines.CORNER);
+    }
+
     public void setOwner(UUID id) {
         owner = id;
     }
@@ -67,6 +213,15 @@ public class AlinaEntity extends PathfinderMob {
     @Override
     protected void customServerAiStep(ServerLevel level) {
         super.customServerAiStep(level);
+        survive(level);
+        entityData.set(SITTING, manualSit || phase == Phase.REST);
+        if (danceTicks > 0) {
+            danceTicks--;
+            setYRot(getYRot() + 30);
+            setYBodyRot(getYRot());
+            setYHeadRot(getYRot());
+            if (danceTicks % 12 == 0 && onGround()) getJumpControl().jump();
+        }
         if (lookTicks > 0) {
             lookTicks--;
             getLookControl().setLookAt(lookPoint.x, lookPoint.y, lookPoint.z);
@@ -85,8 +240,14 @@ public class AlinaEntity extends PathfinderMob {
 
     @Override
     public boolean hurtServer(ServerLevel level, DamageSource source, float amount) {
-        // пока боя нет, Алина неуязвима (кроме /kill и пустоты)
-        return source.is(DamageTypeTags.BYPASSES_INVULNERABILITY) && super.hurtServer(level, source, amount);
+        if (source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) return super.hurtServer(level, source, amount);
+        Entity by = source.getEntity();
+        if (by != null && by != this) {
+            sinceHit = 0;
+            startle(by);
+        }
+        float allowed = Math.min(amount, getHealth() - 1); // умереть не может, остаётся на 1 хп
+        return allowed > 0 && super.hurtServer(level, source, allowed);
     }
 
     @Override
@@ -98,12 +259,14 @@ public class AlinaEntity extends PathfinderMob {
     public void addAdditionalSaveData(ValueOutput output) {
         super.addAdditionalSaveData(output);
         if (owner != null) output.store("Owner", UUIDUtil.CODEC, owner);
+        output.putBoolean("Sit", manualSit);
     }
 
     @Override
     public void readAdditionalSaveData(ValueInput input) {
         super.readAdditionalSaveData(input);
         input.read("Owner", UUIDUtil.CODEC).ifPresent(id -> owner = id);
+        manualSit = input.getBooleanOr("Sit", false);
     }
 
     private class FollowGoal extends Goal {
@@ -114,6 +277,7 @@ public class AlinaEntity extends PathfinderMob {
         private boolean wants(double minDistance) {
             ServerPlayer p = ownerPlayer();
             return p != null && p.level() == level() && lookTicks == 0
+                    && !isBusy() && !manualSit && danceTicks == 0
                     && !AlinaState.get(p.level().getServer()).of(owner).staying
                     && distanceToSqr(p) > minDistance * minDistance;
         }

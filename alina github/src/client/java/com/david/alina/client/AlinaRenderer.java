@@ -34,10 +34,12 @@ public class AlinaRenderer extends HumanoidMobRenderer<AlinaEntity, AvatarRender
         state.showRightSleeve = true;
         state.showLeftPants = true;
         state.showRightPants = true;
+        state.isPassenger = entity.isSitting(); // поза сидя
     }
 
     @Override
     protected void scale(AvatarRenderState state, PoseStack pose) {
+        if (state.isPassenger) pose.translate(0.0F, 0.625F, 0.0F); // опускаем на пол
         pose.scale(0.9375F, 0.9375F, 0.9375F); // ростом как игрок
     }
 
