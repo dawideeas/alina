@@ -11,7 +11,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
 public class AlinaScreen extends Screen {
-    private static final String VERSION = "1.2.0";
+    private static final String VERSION = "1.3.0";
     private static final int R = 16; // радиус кружка
 
     /** x и y в долях от радиуса меню. */

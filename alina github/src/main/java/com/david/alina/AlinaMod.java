@@ -29,6 +29,7 @@ public class AlinaMod implements ModInitializer {
                 EntityType.Builder.of(AlinaEntity::new, MobCategory.MISC)
                         .sized(0.6F, 1.8F).clientTrackingRange(10).build(ResourceKey.create(Registries.ENTITY_TYPE, id)));
         FabricDefaultAttributeRegistry.register(ALINA, AlinaEntity.createAttributes());
+        AlinaNet.register();
 
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
                 AlinaBrain.onJoin(handler.getPlayer()));

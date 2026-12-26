@@ -35,6 +35,7 @@ public class AlinaRenderer extends HumanoidMobRenderer<AlinaEntity, AvatarRender
         state.showLeftPants = true;
         state.showRightPants = true;
         state.isPassenger = entity.isSitting(); // поза сидя
+        if (entity.isDowned()) state.deathTime = 20.0F; // лежит без сознания
     }
 
     @Override

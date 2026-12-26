@@ -3,6 +3,19 @@ package com.david.alina;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.NeutralMob;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
@@ -40,6 +53,22 @@ public class AlinaEntity extends PathfinderMob {
 
     private static final EntityDataAccessor<Integer> TRUST =
             SynchedEntityData.defineId(AlinaEntity.class, EntityDataSerializers.INT);
+
+    private static final EntityDataAccessor<Boolean> DOWNED =
+            SynchedEntityData.defineId(AlinaEntity.class, EntityDataSerializers.BOOLEAN);
+    // скорости подобраны под игрока: шаг и спринт
+    private static final double WALK = 1.05;
+    private static final double RUN = 0.92; // спринт сам добавляет 30%
+
+    private boolean downed;
+    private int reviveTicks;
+    private int lastRevive;
+    private float exhaustion;
+    private int holdTicks;
+    private ItemStack eating = ItemStack.EMPTY;
+    private boolean hitByOwner;
+    private boolean sulking;
+    private long lastOwnerHit = -100000;
 
     private enum Phase { CALM, FLEE, TO_CORNER, REST }
 
@@ -80,6 +109,7 @@ public class AlinaEntity extends PathfinderMob {
         super.defineSynchedData(builder);
         builder.define(SITTING, false);
         builder.define(TRUST, 0);
+        builder.define(DOWNED, false);
     }
 
     public boolean isSitting() {
@@ -89,6 +119,24 @@ public class AlinaEntity extends PathfinderMob {
     /** Привязанность, видна и на клиенте (для меню). */
     public int getTrust() {
         return entityData.get(TRUST);
+    }
+
+    public boolean isDowned() {
+        return entityData.get(DOWNED);
+    }
+
+    private AlinaState.Memory memory() {
+        return AlinaState.get(((ServerLevel) level()).getServer()).of(owner);
+    }
+
+    private void dirty() {
+        AlinaState.get(((ServerLevel) level()).getServer()).setDirty();
+    }
+
+    /** Идти или бежать, как игрок. */
+    public void go(double x, double y, double z, boolean run) {
+        setSprinting(run && !isInWater());
+        getNavigation().moveTo(x, y, z, isSprinting() ? RUN : WALK);
     }
 
     public boolean isBusy() {
@@ -120,16 +168,16 @@ public class AlinaEntity extends PathfinderMob {
 
     private void startle(Entity threat) {
         attacker = threat;
+        boolean byOwner = threat.getUUID().equals(owner);
+        if (byOwner) hitByOwner = true;
         if (phase == Phase.FLEE) return;
         release();
         phase = Phase.FLEE;
-        say(threat.getUUID().equals(owner) ? Lines.OUCH : Lines.SCARED);
+        say(byOwner ? Lines.OUCH : Lines.SCARED);
     }
 
     private void survive(ServerLevel level) {
         sinceHit++;
-        if (tickCount % 40 == 0 && phase != Phase.FLEE && getHealth() < getMaxHealth()) heal(1);
-
         if (tickCount % 10 == 0) {
             var close = level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(5),
                     m -> m.isAlive() && hasLineOfSight(m));
@@ -152,7 +200,8 @@ public class AlinaEntity extends PathfinderMob {
             getNavigation().stop();
             if (--phaseTicks <= 0) {
                 phase = Phase.CALM;
-                say(Lines.RECOVERED);
+                say(hitByOwner && !sulking ? Lines.FORGIVE : Lines.RECOVERED);
+                hitByOwner = false;
             }
         }
     }
@@ -171,7 +220,7 @@ public class AlinaEntity extends PathfinderMob {
                 break;
             }
         }
-        if (best != null) getNavigation().moveTo(best.x, best.y, best.z, 1.5);
+        if (best != null) go(best.x, best.y, best.z, true);
     }
 
     private boolean solid(BlockPos pos) {
@@ -190,7 +239,8 @@ public class AlinaEntity extends PathfinderMob {
         for (BlockPos pos : BlockPos.betweenClosed(me.offset(-8, -2, -8), me.offset(8, 2, 8))) {
             if (isCorner(pos) && (corner == null || pos.distSqr(me) < corner.distSqr(me))) corner = pos.immutable();
         }
-        if (corner != null && getNavigation().moveTo(corner.getX() + 0.5, corner.getY(), corner.getZ() + 0.5, 1.1)) {
+        setSprinting(false);
+        if (corner != null && getNavigation().moveTo(corner.getX() + 0.5, corner.getY(), corner.getZ() + 0.5, WALK)) {
             phase = Phase.TO_CORNER;
             phaseTicks = 200;
         } else {
@@ -200,9 +250,211 @@ public class AlinaEntity extends PathfinderMob {
 
     private void rest() {
         phase = Phase.REST;
-        phaseTicks = 200; // 10 секунд
+        sulking = false;
+        phaseTicks = 100; // 5 секунд
+        if (hitByOwner) {
+            long now = level().getGameTime();
+            if (now - lastOwnerHit < 2400) { // второй раз за 2 минуты
+                sulking = true;
+                phaseTicks = 300;
+            }
+            lastOwnerHit = now;
+        }
+        setSprinting(false);
         getNavigation().stop();
-        say(Lines.CORNER);
+        say(sulking ? Lines.SULK : Lines.CORNER);
+    }
+
+    // ---------- смерть и воскрешение ----------
+
+    private void goDown() {
+        release();
+        downed = true;
+        entityData.set(DOWNED, true);
+        setPose(Pose.STANDING);
+        setSprinting(false);
+        setHealth(1);
+        clearFire();
+        hitByOwner = false;
+        AlinaState.Memory m = memory();
+        m.downed = true;
+        m.staying = true;
+        m.health = 0;
+        dirty();
+        ServerPlayer p = ownerPlayer();
+        if (p != null) {
+            BlockPos at = blockPosition();
+            p.sendSystemMessage(Component.literal("Alina умерла... (" + at.getX() + " " + at.getY() + " " + at.getZ() + ")"));
+        }
+    }
+
+    @Override
+    public InteractionResult mobInteract(Player player, InteractionHand hand) {
+        if (!isDowned()) return super.mobInteract(player, hand);
+        if (hand != InteractionHand.MAIN_HAND || !player.isShiftKeyDown()) return InteractionResult.PASS;
+        if (!(level() instanceof ServerLevel)) return InteractionResult.SUCCESS;
+        if (!player.getUUID().equals(owner)) return InteractionResult.PASS;
+
+        // пока ПКМ зажат, клик повторяется каждые 4 тика
+        int gap = tickCount - lastRevive;
+        reviveTicks = gap <= 8 ? reviveTicks + gap : 4;
+        lastRevive = tickCount;
+        int filled = Math.min(10, reviveTicks / 8);
+        player.displayClientMessage(Component.literal(
+                "Поднимаешь Алину " + "■".repeat(filled) + "□".repeat(10 - filled)), true);
+        if (reviveTicks >= 80) revive(player);
+        return InteractionResult.SUCCESS;
+    }
+
+    private void revive(Player player) {
+        reviveTicks = 0;
+        downed = false;
+        entityData.set(DOWNED, false);
+        teleportTo(player.getX(), player.getY(), player.getZ());
+        setHealth(10);
+        AlinaState.Memory m = memory();
+        m.downed = false;
+        m.staying = false;
+        m.health = 10;
+        m.food = Math.max(m.food, 10);
+        dirty();
+        say(Lines.REVIVED);
+    }
+
+    // ---------- голод, вещи, бег ----------
+
+    private void hold(ItemStack stack, int ticks) {
+        setItemSlot(EquipmentSlot.MAINHAND, stack.copyWithCount(1));
+        setDropChance(EquipmentSlot.MAINHAND, 0);
+        holdTicks = ticks;
+    }
+
+    private void hunger(ServerLevel level, AlinaState.Memory m) {
+        if (isSprinting() && getDeltaMovement().horizontalDistanceSqr() > 0.005) exhaustion += 0.028F;
+        if (exhaustion >= 4) {
+            exhaustion -= 4;
+            m.food = Math.max(0, m.food - 1);
+            if (m.food == 6) say(Lines.HUNGRY);
+        }
+        Difficulty difficulty = level.getDifficulty();
+        if (difficulty == Difficulty.PEACEFUL && tickCount % 20 == 0 && m.food < 20) m.food++;
+        if (tickCount % 80 == 0) {
+            if (m.food >= 18 && getHealth() < getMaxHealth()) {
+                heal(1);
+                exhaustion += 3;
+            } else if (m.food == 0) {
+                float floor = difficulty == Difficulty.HARD ? 0 : difficulty == Difficulty.NORMAL ? 1 : 10;
+                if (getHealth() > floor) hurtServer(level, damageSources().starve(), 1);
+            }
+        }
+    }
+
+    private static boolean edible(ItemStack stack) {
+        return stack.has(DataComponents.FOOD) && !stack.is(Items.ROTTEN_FLESH) && !stack.is(Items.SPIDER_EYE)
+                && !stack.is(Items.POISONOUS_POTATO) && !stack.is(Items.PUFFERFISH) && !stack.is(Items.CHORUS_FRUIT);
+    }
+
+    private void eat(AlinaState.Memory m) {
+        if (!eating.isEmpty()) {
+            if (holdTicks > 0) return;
+            for (ItemStack slot : m.items) {
+                if (ItemStack.isSameItem(slot, eating)) {
+                    FoodProperties food = slot.get(DataComponents.FOOD);
+                    if (food != null) m.food = Math.min(20, m.food + food.nutrition());
+                    slot.shrink(1);
+                    dirty();
+                    break;
+                }
+            }
+            eating = ItemStack.EMPTY;
+        } else if (m.food <= 14 && phase == Phase.CALM && holdTicks == 0 && tickCount % 40 == 0) {
+            for (ItemStack slot : m.items) {
+                if (edible(slot)) {
+                    eating = slot.copyWithCount(1);
+                    hold(eating, 32);
+                    break;
+                }
+            }
+        }
+    }
+
+    /** Подбирает только то, что выбросил хозяин, чтобы не воровать лут. */
+    private void pickUp(ServerLevel level, AlinaState.Memory m) {
+        if (tickCount % 5 != 0 || phase != Phase.CALM) return;
+        var drops = level.getEntitiesOfClass(ItemEntity.class, getBoundingBox().inflate(8, 3, 8),
+                e -> e.isAlive() && e.getOwner() != null && e.getOwner().getUUID().equals(owner));
+        for (ItemEntity drop : drops) {
+            if (drop.hasPickUpDelay()) continue;
+            if (distanceToSqr(drop) > 4) {
+                if (!manualSit && !m.staying) go(drop.getX(), drop.getY(), drop.getZ(), false);
+                return;
+            }
+            ItemStack stack = drop.getItem().copy();
+            ItemStack shown = stack.copyWithCount(1);
+            int before = stack.getCount();
+            m.add(stack);
+            if (stack.getCount() == before) continue; // инвентарь полон
+            take(drop, before - stack.getCount());
+            if (stack.isEmpty()) drop.discard();
+            else drop.setItem(stack);
+            dirty();
+            eating = ItemStack.EMPTY;
+            hold(shown, 80);
+            react(shown);
+            return;
+        }
+    }
+
+    private void react(ItemStack stack) {
+        ServerPlayer p = ownerPlayer();
+        if (p == null) return;
+        String[][] set;
+        if (stack.is(ItemTags.SWORDS)) set = Lines.GOT_SWORD;
+        else if (edible(stack)) set = Lines.GOT_FOOD;
+        else if (stack.is(ItemTags.PICKAXES) || stack.is(ItemTags.AXES) || stack.is(ItemTags.SHOVELS)
+                || stack.is(ItemTags.HOES) || stack.is(Items.BOW) || stack.is(Items.CROSSBOW)
+                || stack.is(Items.TRIDENT)) set = Lines.GOT_TOOL;
+        else set = Lines.GOT_ITEM;
+        // название предмета подставляется компонентом, чтобы было на языке игрока
+        String[] parts = Lines.pick(set, memory().trust).split("%s", -1);
+        MutableComponent text = Component.literal(parts[0]);
+        if (parts.length > 1) text.append(stack.getHoverName()).append(parts[1]);
+        p.sendSystemMessage(text);
+    }
+
+    /** Злые мобы видят в ней цель, как в игроке. */
+    private void attractMonsters(ServerLevel level) {
+        if (tickCount % 20 != 0) return;
+        for (Monster mob : level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(16),
+                e -> e.isAlive() && !(e instanceof NeutralMob))) {
+            if (mob.getTarget() == null && mob.hasLineOfSight(this)) mob.setTarget(this);
+        }
+    }
+
+    private void sprintJump() {
+        if (getNavigation().isDone()) {
+            setSprinting(false);
+        } else if (isSprinting() && onGround() && !solid(blockPosition().above(2))) {
+            getJumpControl().jump();
+            exhaustion += 0.2F;
+        }
+    }
+
+    private void live(ServerLevel level) {
+        if (owner == null) return;
+        AlinaState.Memory m = memory();
+        if (holdTicks > 0) holdTicks--;
+        if (holdTicks == 0 && !getMainHandItem().isEmpty()) setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+        hunger(level, m);
+        if (downed) return;
+        eat(m);
+        pickUp(level, m);
+        attractMonsters(level);
+        sprintJump();
+        if (tickCount % 10 == 0) {
+            m.health = getHealth();
+            dirty();
+        }
     }
 
     public void setOwner(UUID id) {
@@ -223,7 +475,14 @@ public class AlinaEntity extends PathfinderMob {
     @Override
     protected void customServerAiStep(ServerLevel level) {
         super.customServerAiStep(level);
+        if (downed) {
+            getNavigation().stop();
+            setSprinting(false);
+            return;
+        }
         survive(level);
+        live(level);
+        if (downed) return;
         entityData.set(SITTING, manualSit);
         setPose(phase == Phase.REST ? Pose.CROUCHING : Pose.STANDING);
         if (owner != null && tickCount % 10 == 0) {
@@ -255,13 +514,22 @@ public class AlinaEntity extends PathfinderMob {
     @Override
     public boolean hurtServer(ServerLevel level, DamageSource source, float amount) {
         if (source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) return super.hurtServer(level, source, amount);
+        if (downed) return false;
         Entity by = source.getEntity();
         if (by != null && by != this) {
             sinceHit = 0;
             startle(by);
         }
-        float allowed = Math.min(amount, getHealth() - 1); // умереть не может, остаётся на 1 хп
-        return allowed > 0 && super.hurtServer(level, source, allowed);
+        if (amount >= getHealth() && owner != null) {
+            goDown();
+            return true;
+        }
+        boolean hurt = super.hurtServer(level, source, amount);
+        if (hurt && owner != null) {
+            memory().health = getHealth();
+            exhaustion += 0.1F;
+        }
+        return hurt;
     }
 
     @Override
@@ -274,6 +542,7 @@ public class AlinaEntity extends PathfinderMob {
         super.addAdditionalSaveData(output);
         if (owner != null) output.store("Owner", UUIDUtil.CODEC, owner);
         output.putBoolean("Sit", manualSit);
+        output.putBoolean("Downed", downed);
     }
 
     @Override
@@ -281,6 +550,8 @@ public class AlinaEntity extends PathfinderMob {
         super.readAdditionalSaveData(input);
         input.read("Owner", UUIDUtil.CODEC).ifPresent(id -> owner = id);
         manualSit = input.getBooleanOr("Sit", false);
+        downed = input.getBooleanOr("Downed", false);
+        entityData.set(DOWNED, downed);
     }
 
     private class FollowGoal extends Goal {
@@ -291,7 +562,7 @@ public class AlinaEntity extends PathfinderMob {
         private boolean wants(double minDistance) {
             ServerPlayer p = ownerPlayer();
             return p != null && p.level() == level() && lookTicks == 0
-                    && !isBusy() && !manualSit && danceTicks == 0
+                    && !isBusy() && !manualSit && !downed && danceTicks == 0
                     && !AlinaState.get(p.level().getServer()).of(owner).staying
                     && distanceToSqr(p) > minDistance * minDistance;
         }
@@ -309,11 +580,16 @@ public class AlinaEntity extends PathfinderMob {
         @Override
         public void tick() {
             ServerPlayer p = ownerPlayer();
-            if (p != null && tickCount % 5 == 0) getNavigation().moveTo(p, 1.25);
+            if (p != null && tickCount % 4 < 2) {
+                // далеко и не голодная: бежит с прыжками
+                boolean run = distanceToSqr(p) > (isSprinting() ? 16 : 36) && memory().food > 6;
+                go(p.getX(), p.getY(), p.getZ(), run);
+            }
         }
 
         @Override
         public void stop() {
+            setSprinting(false);
             getNavigation().stop();
         }
     }

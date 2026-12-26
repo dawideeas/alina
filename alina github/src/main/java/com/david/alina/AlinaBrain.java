@@ -8,6 +8,8 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.phys.Vec3;
@@ -48,13 +50,13 @@ public final class AlinaBrain {
             if (alina == null) {
                 // первый раз спавним сразу, потом ждём 5 секунд: вдруг ещё грузится
                 int missing = MISSING.merge(id, 1, Integer::sum);
-                if (!m.met && m.entityId == null || !m.staying && missing > 100) {
+                if (!m.downed && (!m.met && m.entityId == null || !m.staying && missing > 100)) {
                     spawn(player, m, state);
                     MISSING.put(id, 0);
                 }
             } else {
                 MISSING.put(id, 0);
-                boolean far = !alina.isBusy() && (alina.level() != player.level() || alina.distanceToSqr(player) > 24 * 24);
+                boolean far = !m.downed && !alina.isBusy() && (alina.level() != player.level() || alina.distanceToSqr(player) > 24 * 24);
                 if (!m.staying && far && (player.onGround() || player.isInWater())) {
                     if (alina.level() == player.level()) {
                         alina.teleportTo(player.getX(), player.getY(), player.getZ());
@@ -89,6 +91,7 @@ public final class AlinaBrain {
         alina.snapTo(player.getX(), player.getY(), player.getZ(), player.getYRot(), 0);
         alina.setCustomName(Component.literal("Alina"));
         alina.setCustomNameVisible(true);
+        alina.setHealth(m.health > 0 ? m.health : 20);
         m.entityId = alina.getUUID();
         state.setDirty();
         level.addFreshEntity(alina);
@@ -128,6 +131,12 @@ public final class AlinaBrain {
         AlinaEntity alina = find(player.level().getServer(), m.entityId);
         boolean near = alina != null && alina.level() == player.level();
         int t = m.trust;
+        if (m.downed) {
+            if (has(text, "пойдем со мной", "иди за мной", "стой тут", "иди сюда", "как ты")) {
+                player.sendSystemMessage(Component.literal("Alina мертва. Подойди, зажми шифт и держи ПКМ."));
+            }
+            return;
+        }
 
         if (has(text, "пойдем со мной", "иди за мной", "пошли со мной")) {
             m.staying = false;
@@ -145,7 +154,7 @@ public final class AlinaBrain {
                         "X " + m.home.getX() + ", Y " + m.home.getY() + ", Z " + m.home.getZ()));
             }
         } else if (has(text, "стой тут", "стой здесь", "посмотри туда", "иди сюда", "подойди", "сядь", "присядь",
-                "потанцуй", "что рядом", "кто рядом", "как ты", "как дела", "спасибо", "ты молодец")) {
+                "потанцуй", "что рядом", "кто рядом", "как ты", "как дела", "спасибо", "ты молодец", "отдай вещи", "верни вещи")) {
             if (!near) {
                 say(player, Lines.pick(Lines.FAR, t));
                 return;
@@ -154,13 +163,21 @@ public final class AlinaBrain {
                 m.staying = true;
                 alina.release();
                 say(player, Lines.pick(Lines.STAY, t));
+            } else if (has(text, "отдай вещи", "верни вещи")) {
+                for (int s = 0; s < AlinaState.SLOTS; s++) {
+                    if (m.items.get(s).isEmpty()) continue;
+                    player.level().addFreshEntity(new ItemEntity(player.level(),
+                            player.getX(), player.getY() + 0.5, player.getZ(), m.items.get(s)));
+                    m.items.set(s, ItemStack.EMPTY);
+                }
+                say(player, Lines.pick(Lines.GIVE_BACK, t));
             } else if (has(text, "посмотри туда")) {
                 alina.lookWhere(player.pick(40, 1.0F, false).getLocation());
                 say(player, Lines.pick(Lines.LOOK, t));
             } else if (has(text, "иди сюда", "подойди")) {
                 alina.release();
                 if (alina.distanceToSqr(player) > 24 * 24) alina.teleportTo(player.getX(), player.getY(), player.getZ());
-                else alina.getNavigation().moveTo(player, 1.35);
+                else alina.go(player.getX(), player.getY(), player.getZ(), alina.distanceToSqr(player) > 36);
                 say(player, Lines.pick(Lines.COME, t));
             } else if (has(text, "сядь", "присядь")) {
                 m.staying = true;
