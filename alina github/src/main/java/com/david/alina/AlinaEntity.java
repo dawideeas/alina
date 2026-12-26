@@ -18,6 +18,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.DamageTypeTags;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
@@ -36,6 +37,9 @@ import java.util.UUID;
 public class AlinaEntity extends PathfinderMob {
     private static final EntityDataAccessor<Boolean> SITTING =
             SynchedEntityData.defineId(AlinaEntity.class, EntityDataSerializers.BOOLEAN);
+
+    private static final EntityDataAccessor<Integer> TRUST =
+            SynchedEntityData.defineId(AlinaEntity.class, EntityDataSerializers.INT);
 
     private enum Phase { CALM, FLEE, TO_CORNER, REST }
 
@@ -75,10 +79,16 @@ public class AlinaEntity extends PathfinderMob {
     protected void defineSynchedData(SynchedEntityData.Builder builder) {
         super.defineSynchedData(builder);
         builder.define(SITTING, false);
+        builder.define(TRUST, 0);
     }
 
     public boolean isSitting() {
         return entityData.get(SITTING);
+    }
+
+    /** Привязанность, видна и на клиенте (для меню). */
+    public int getTrust() {
+        return entityData.get(TRUST);
     }
 
     public boolean isBusy() {
@@ -214,7 +224,11 @@ public class AlinaEntity extends PathfinderMob {
     protected void customServerAiStep(ServerLevel level) {
         super.customServerAiStep(level);
         survive(level);
-        entityData.set(SITTING, manualSit || phase == Phase.REST);
+        entityData.set(SITTING, manualSit);
+        setPose(phase == Phase.REST ? Pose.CROUCHING : Pose.STANDING);
+        if (owner != null && tickCount % 10 == 0) {
+            entityData.set(TRUST, AlinaState.get(level.getServer()).of(owner).trust);
+        }
         if (danceTicks > 0) {
             danceTicks--;
             setYRot(getYRot() + 30);
