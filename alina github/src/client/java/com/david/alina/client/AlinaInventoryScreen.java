@@ -7,6 +7,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
@@ -19,6 +20,7 @@ public class AlinaInventoryScreen extends Screen {
     private AlinaNet.Data data;
     private int ticks;
     private long opened;
+    private int hoveredSlot = -1;
 
     public AlinaInventoryScreen() {
         super(Component.literal("Инвентарь Алины"));
@@ -87,6 +89,7 @@ public class AlinaInventoryScreen extends Screen {
         g.drawString(font, "Вещи", x + 94, y + 12, GOLD, false);
         g.drawString(font, "Хотбар", x + 94, y + 100, GOLD, false);
         ItemStack hovered = ItemStack.EMPTY;
+        hoveredSlot = -1;
         for (int i = 0; i < data.items().size(); i++) {
             int sx = x + 94 + (i % 9) * 18;
             int sy = i < 9 ? y + 112 : y + 24 + (i / 9 - 1) * 18 + 2;
@@ -96,11 +99,25 @@ public class AlinaInventoryScreen extends Screen {
             if (stack.isEmpty()) continue;
             g.renderItem(stack, sx + 1, sy + 1);
             g.renderItemDecorations(font, stack, sx + 1, sy + 1);
-            if (over) hovered = stack;
+            if (over) {
+                hovered = stack;
+                hoveredSlot = i;
+            }
         }
         if (!hovered.isEmpty()) {
-            g.drawCenteredString(font, hovered.getHoverName(), x + 94 + 80, y + 84, 0xFFFFFFFF);
+            g.drawCenteredString(font, hovered.getHoverName(), x + 94 + 80, y + 80, 0xFFFFFFFF);
+            g.drawCenteredString(font, "клик: пусть отдаст", x + 94 + 80, y + 90, 0xFF9A9A9A);
         }
+    }
+
+    @Override
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (hoveredSlot >= 0) {
+            ClientPlayNetworking.send(new AlinaNet.Drop(hoveredSlot));
+            hoveredSlot = -1;
+            return true;
+        }
+        return super.mouseClicked(event, doubleClick);
     }
 
     @Override

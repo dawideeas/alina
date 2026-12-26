@@ -1,5 +1,10 @@
 package com.david.alina;
 
+import java.util.List;
+import java.util.Comparator;
+import java.util.ArrayList;
+import net.minecraft.world.level.pathfinder.Path;
+import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.UUIDUtil;
@@ -66,6 +71,8 @@ public class AlinaEntity extends PathfinderMob {
     private float exhaustion;
     private int holdTicks;
     private ItemStack eating = ItemStack.EMPTY;
+    private ItemStack returning = ItemStack.EMPTY;
+    private int lastBehind = -1000;
     private boolean hitByOwner;
     private boolean sulking;
     private long lastOwnerHit = -100000;
@@ -179,20 +186,21 @@ public class AlinaEntity extends PathfinderMob {
     private void survive(ServerLevel level) {
         sinceHit++;
         if (tickCount % 10 == 0) {
-            var close = level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(5),
+            var close = level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(8),
                     m -> m.isAlive() && hasLineOfSight(m));
             if (!close.isEmpty()) startle(close.get(0));
         }
 
         if (phase == Phase.FLEE) {
-            if (tickCount % 10 != 0) return;
-            var monsters = level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(10), Entity::isAlive);
+            if (tickCount % 5 != 0) return;
+            var monsters = level.getEntitiesOfClass(Monster.class, getBoundingBox().inflate(12), Entity::isAlive);
+            monsters.sort(Comparator.comparingDouble(x -> distanceToSqr(x))); // самый близкий первым
             if (monsters.isEmpty() && sinceHit > 100) {
                 goToCorner(level);
                 return;
             }
             Entity threat = monsters.isEmpty() ? attacker : monsters.get(0);
-            if (threat != null && (getNavigation().isDone() || tickCount % 30 == 0)) runFrom(level, threat);
+            if (threat != null && (getNavigation().isDone() || tickCount % 15 == 0)) runFrom(level, threat);
         } else if (phase == Phase.TO_CORNER) {
             boolean arrived = distanceToSqr(Vec3.atBottomCenterOf(corner)) < 1.5;
             if (arrived || --phaseTicks <= 0 || getNavigation().isDone()) rest();
@@ -206,21 +214,58 @@ public class AlinaEntity extends PathfinderMob {
         }
     }
 
+    /** Ищет точку подальше от угрозы, до которой реально дойти, не пробегая мимо неё. */
     private void runFrom(ServerLevel level, Entity threat) {
-        Vec3 best = null;
-        for (int i = 0; i < 10; i++) {
-            Vec3 pos = DefaultRandomPos.getPosAway(this, 16, 7, threat.position());
-            if (pos == null) continue;
-            if (best == null) best = pos;
-            // прячемся: точка, которую обидчик не видит
-            HitResult hit = level.clip(new ClipContext(threat.getEyePosition(), pos.add(0, 1.4, 0),
-                    ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
-            if (hit.getType() == HitResult.Type.BLOCK) {
-                best = pos;
-                break;
+        Vec3 from = threat.position();
+        double now = position().distanceTo(from);
+        List<Vec3> spots = new ArrayList<>();
+        for (int a = 0; a < 16; a++) {
+            double angle = Math.PI * 2 * a / 16;
+            for (int r : new int[]{12, 6}) {
+                BlockPos ground = ground(BlockPos.containing(getX() + Math.cos(angle) * r, getY(), getZ() + Math.sin(angle) * r));
+                if (ground == null) continue;
+                Vec3 spot = Vec3.atBottomCenterOf(ground);
+                if (spot.distanceTo(from) > now + 3) spots.add(spot);
             }
         }
-        if (best != null) go(best.x, best.y, best.z, true);
+        spots.sort(Comparator.comparingDouble((Vec3 v) -> v.distanceTo(from)).reversed());
+        for (int i = 0; i < Math.min(8, spots.size()); i++) {
+            Vec3 spot = spots.get(i);
+            Path path = getNavigation().createPath(BlockPos.containing(spot), 0);
+            if (path != null && path.canReach() && !passesNear(path, from, Math.min(2.5, now - 0.5))) {
+                go(spot.x, spot.y, spot.z, true);
+                return;
+            }
+        }
+        hideBehindOwner(threat);
+    }
+
+    private static boolean passesNear(Path path, Vec3 point, double distance) {
+        for (int i = 0; i < path.getNodeCount(); i++) {
+            if (Vec3.atBottomCenterOf(path.getNodePos(i)).distanceTo(point) < distance) return true;
+        }
+        return false;
+    }
+
+    private BlockPos ground(BlockPos start) {
+        for (int dy = 3; dy >= -4; dy--) {
+            BlockPos p = start.above(dy);
+            if (!solid(p) && !solid(p.above()) && solid(p.below()) && level().getFluidState(p).isEmpty()) return p;
+        }
+        return null;
+    }
+
+    /** Бежать некуда: встаёт так, чтобы игрок был между ней и угрозой. */
+    private void hideBehindOwner(Entity threat) {
+        ServerPlayer p = ownerPlayer();
+        if (p == null || p.level() != level() || !p.isAlive() || p == threat) return;
+        Vec3 away = p.position().subtract(threat.position()).multiply(1, 0, 1).normalize();
+        Vec3 spot = p.position().add(away.scale(1.5));
+        go(spot.x, spot.y, spot.z, true);
+        if (tickCount - lastBehind > 200) {
+            lastBehind = tickCount;
+            say(Lines.BEHIND);
+        }
     }
 
     private boolean solid(BlockPos pos) {
@@ -380,7 +425,7 @@ public class AlinaEntity extends PathfinderMob {
 
     /** Подбирает только то, что выбросил хозяин, чтобы не воровать лут. */
     private void pickUp(ServerLevel level, AlinaState.Memory m) {
-        if (tickCount % 5 != 0 || phase != Phase.CALM) return;
+        if (tickCount % 5 != 0 || phase != Phase.CALM || !returning.isEmpty()) return;
         var drops = level.getEntitiesOfClass(ItemEntity.class, getBoundingBox().inflate(8, 3, 8),
                 e -> e.isAlive() && e.getOwner() != null && e.getOwner().getUUID().equals(owner));
         for (ItemEntity drop : drops) {
@@ -399,27 +444,54 @@ public class AlinaEntity extends PathfinderMob {
             else drop.setItem(stack);
             dirty();
             eating = ItemStack.EMPTY;
-            hold(shown, 80);
-            react(shown);
+            String[][] refusal = refusal(shown);
+            if (refusal != null) returning = shown;
+            hold(shown, refusal != null ? 50 : 80);
+            react(shown, refusal);
             return;
         }
     }
 
-    private void react(ItemStack stack) {
+    /** Реплика для оружия и инструментов, для остального null. */
+    private static String[][] refusal(ItemStack stack) {
+        if (stack.is(ItemTags.SWORDS)) return Lines.GOT_SWORD;
+        if (stack.is(ItemTags.PICKAXES)) return Lines.GOT_PICKAXE;
+        if (stack.is(ItemTags.AXES)) return Lines.GOT_AXE;
+        if (stack.is(ItemTags.SHOVELS)) return Lines.GOT_SHOVEL;
+        if (stack.is(ItemTags.HOES)) return Lines.GOT_HOE;
+        if (stack.is(Items.BOW)) return Lines.GOT_BOW;
+        if (stack.is(Items.CROSSBOW)) return Lines.GOT_CROSSBOW;
+        if (stack.is(Items.TRIDENT)) return Lines.GOT_TRIDENT;
+        if (stack.is(Items.MACE)) return Lines.GOT_MACE;
+        if (stack.is(Items.SHIELD)) return Lines.GOT_SHIELD;
+        if (stack.is(Items.SHEARS)) return Lines.GOT_SHEARS;
+        if (stack.is(Items.FISHING_ROD)) return Lines.GOT_ROD;
+        if (stack.is(Items.FLINT_AND_STEEL)) return Lines.GOT_FLINT;
+        if (stack.is(ItemTags.SPEARS)) return Lines.GOT_SPEAR;
+        return null;
+    }
+
+    private void react(ItemStack stack, String[][] refusal) {
         ServerPlayer p = ownerPlayer();
         if (p == null) return;
-        String[][] set;
-        if (stack.is(ItemTags.SWORDS)) set = Lines.GOT_SWORD;
-        else if (edible(stack)) set = Lines.GOT_FOOD;
-        else if (stack.is(ItemTags.PICKAXES) || stack.is(ItemTags.AXES) || stack.is(ItemTags.SHOVELS)
-                || stack.is(ItemTags.HOES) || stack.is(Items.BOW) || stack.is(Items.CROSSBOW)
-                || stack.is(Items.TRIDENT)) set = Lines.GOT_TOOL;
-        else set = Lines.GOT_ITEM;
-        // название предмета подставляется компонентом, чтобы было на языке игрока
-        String[] parts = Lines.pick(set, memory().trust).split("%s", -1);
-        MutableComponent text = Component.literal(parts[0]);
-        if (parts.length > 1) text.append(stack.getHoverName()).append(parts[1]);
-        p.sendSystemMessage(text);
+        String[][] set = refusal != null ? refusal : edible(stack) ? Lines.GOT_FOOD : Lines.GOT_ITEM;
+        AlinaBrain.sayNamed(p, Lines.pick(set, memory().trust), stack.getHoverName());
+    }
+
+    private void giveBackTool(AlinaState.Memory m) {
+        if (returning.isEmpty() || holdTicks > 0) return;
+        ServerPlayer p = ownerPlayer();
+        if (p == null) return;
+        for (int s = 0; s < AlinaState.SLOTS; s++) {
+            if (ItemStack.isSameItemSameComponents(m.items.get(s), returning)) {
+                ItemStack stack = m.items.get(s);
+                m.items.set(s, ItemStack.EMPTY);
+                AlinaBrain.toss(p, this, stack);
+                dirty();
+                break;
+            }
+        }
+        returning = ItemStack.EMPTY;
     }
 
     /** Злые мобы видят в ней цель, как в игроке. */
@@ -447,6 +519,7 @@ public class AlinaEntity extends PathfinderMob {
         if (holdTicks == 0 && !getMainHandItem().isEmpty()) setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
         hunger(level, m);
         if (downed) return;
+        giveBackTool(m);
         eat(m);
         pickUp(level, m);
         attractMonsters(level);
@@ -455,6 +528,23 @@ public class AlinaEntity extends PathfinderMob {
             m.health = getHealth();
             dirty();
         }
+    }
+
+    @Override
+    public EntityDimensions getDefaultDimensions(Pose pose) {
+        // лежит: хитбокс низкий и широкий, накрывает тело в любую сторону
+        return isDowned() ? EntityDimensions.fixed(1.8F, 0.4F) : super.getDefaultDimensions(pose);
+    }
+
+    @Override
+    public void onSyncedDataUpdated(EntityDataAccessor<?> key) {
+        super.onSyncedDataUpdated(key);
+        if (DOWNED.equals(key)) refreshDimensions();
+    }
+
+    @Override
+    public boolean isPushable() {
+        return !isDowned() && super.isPushable();
     }
 
     public void setOwner(UUID id) {

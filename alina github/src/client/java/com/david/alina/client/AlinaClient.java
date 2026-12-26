@@ -33,6 +33,10 @@ public class AlinaClient implements ClientModInitializer {
             if (context.client().screen instanceof AlinaInventoryScreen screen) screen.update(data);
         });
 
+        // "эй отдай алмазы": ищем по названиям на языке игрока
+        ClientPlayNetworking.registerGlobalReceiver(AlinaNet.Find.TYPE, (data, context) ->
+                ClientPlayNetworking.send(new AlinaNet.Drop(ItemSearch.find(data.query(), data.items()))));
+
         // правый клик по Алине открывает меню (с шифтом или если лежит, клик уходит на сервер)
         UseEntityCallback.EVENT.register((player, level, hand, entity, hit) -> {
             if (level.isClientSide() && hand == InteractionHand.MAIN_HAND && !player.isSpectator()
