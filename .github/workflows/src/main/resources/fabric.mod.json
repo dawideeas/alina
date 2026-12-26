@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "alina",
+  "version": "${version}",
+  "name": "Alina",
+  "description": "Напарница Алина",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.david.alina.AlinaMod"],
+    "client": ["com.david.alina.client.AlinaClient"]
+  },
+  "depends": { "fabricloader": ">=0.16.0", "minecraft": "1.21.11", "java": ">=21", "fabric-api": "*" }
+}
